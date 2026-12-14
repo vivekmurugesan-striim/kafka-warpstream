@@ -1,0 +1,121 @@
+# =============================================================================
+# WarpStream local test stack
+#
+#   warpstream      - WarpStream Agent in "playground" mode (Kafka-compatible
+#                     broker; data stored on local disk, metadata in a free,
+#                     temporary WarpStream Cloud playground cluster)
+#   kafka-ui        - Kafbat UI (open-source "Control Center"-style UI)
+#   redpanda-console- Redpanda Console (second UI, excellent message viewer)
+#   kafka-cli       - Apache Kafka CLI tools (kafka-topics.sh, producers, ...)
+#   init-topics     - One-shot job that creates demo topics and sample data
+#
+# Bring up:   docker compose up -d
+# Tear down:  docker compose down -v
+# =============================================================================
+
+name: warpstream-local
+
+x-warpstream-image: &warpstream-image public.ecr.aws/warpstream-labs/warpstream_agent:latest
+x-kafka-image: &kafka-image apache/kafka:3.9.1
+
+networks:
+  warpstream-net:
+    name: warpstream-net
+
+services:
+  # ---------------------------------------------------------------------------
+  # WarpStream Agent (playground mode)
+  # ---------------------------------------------------------------------------
+  warpstream:
+    image: *warpstream-image
+    container_name: warpstream
+    hostname: warpstream
+    command:
+      - playground
+      # WarpStream advertises a single address to Kafka clients. Advertise the
+      # container hostname so other containers (UIs, CLI) can reach it.
+      # Host clients: add "127.0.0.1 warpstream" to /etc/hosts (see README).
+      - -advertiseHostnameStrategy
+      - custom
+      - -advertiseHostnameCustom
+      - warpstream
+    ports:
+      - "${WARPSTREAM_KAFKA_PORT:-9092}:9092"   # Kafka protocol
+      - "${WARPSTREAM_HTTP_PORT:-8090}:8080"    # Agent HTTP (status / metrics)
+    networks:
+      - warpstream-net
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
+  # One-shot init job: wait for the agent, create demo topics, seed messages
+  # ---------------------------------------------------------------------------
+  init-topics:
+    image: *kafka-image
+    container_name: warpstream-init-topics
+    depends_on:
+      - warpstream
+    environment:
+      BOOTSTRAP: warpstream:9092
+    volumes:
+      - ./scripts:/scripts:ro
+    entrypoint: ["/bin/bash", "/scripts/init-topics.sh"]
+    networks:
+      - warpstream-net
+    restart: "no"
+
+  # ---------------------------------------------------------------------------
+  # Kafbat UI - browse topics, configs, partitions, consumer groups, messages,
+  # and produce messages from the browser.  http://localhost:8081
+  # ---------------------------------------------------------------------------
+  kafka-ui:
+    image: ghcr.io/kafbat/kafka-ui:latest
+    container_name: kafka-ui
+    depends_on:
+      - warpstream
+    ports:
+      - "${KAFKA_UI_PORT:-8081}:8080"
+    environment:
+      KAFKA_CLUSTERS_0_NAME: warpstream-playground
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: warpstream:9092
+      DYNAMIC_CONFIG_ENABLED: "true"
+      # WarpStream is stateless/diskless: there is no ZooKeeper/KRaft or JMX to
+      # connect to, so only the Kafka protocol is configured.
+    networks:
+      - warpstream-net
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
+  # Redpanda Console - alternative UI with a powerful message inspector
+  # (JSON/Avro/Protobuf decoding, filters).  http://localhost:8082
+  # ---------------------------------------------------------------------------
+  redpanda-console:
+    image: docker.redpanda.com/redpandadata/console:latest
+    container_name: redpanda-console
+    depends_on:
+      - warpstream
+    ports:
+      - "${REDPANDA_CONSOLE_PORT:-8082}:8080"
+    environment:
+      KAFKA_BROKERS: warpstream:9092
+    networks:
+      - warpstream-net
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
+  # Kafka CLI toolbox (long-running so you can `docker compose exec` into it)
+  # ---------------------------------------------------------------------------
+  kafka-cli:
+    image: *kafka-image
+    container_name: kafka-cli
+    depends_on:
+      - warpstream
+    environment:
+      BOOTSTRAP: warpstream:9092
+      PATH: /opt/kafka/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+    volumes:
+      - ./scripts:/scripts:ro
+    working_dir: /opt/kafka/bin
+    entrypoint: ["sleep", "infinity"]
+    networks:
+      - warpstream-net
+    restart: unless-stopped
