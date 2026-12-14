@@ -1,0 +1,16 @@
+syntax = "proto3";
+
+package com.example.customers;
+
+message Customer {
+  string customer_id = 1;
+  string name = 2;
+
+  enum Tier {
+    TIER_UNSPECIFIED = 0;
+    BRONZE = 1;
+    SILVER = 2;
+    GOLD = 3;
+  }
+  Tier tier = 3;
+}

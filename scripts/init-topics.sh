@@ -28,6 +28,9 @@ create_topic() {
 create_topic orders        6 --config retention.ms=86400000
 create_topic customers     3 --config cleanup.policy=compact
 create_topic events.raw    1
+# Schema Registry demo topics (records written by init-schemas.sh)
+create_topic orders-avro     3
+create_topic customers-proto 1
 
 echo ">> Topics now in the cluster:"
 "${BIN}/kafka-topics.sh" --bootstrap-server "${BOOTSTRAP}" --list

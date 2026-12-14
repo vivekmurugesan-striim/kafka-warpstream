@@ -3,11 +3,16 @@
 #
 #   warpstream      - WarpStream Agent in "playground" mode (Kafka-compatible
 #                     broker; data stored on local disk, metadata in a free,
-#                     temporary WarpStream Cloud playground cluster)
+#                     temporary WarpStream Cloud playground cluster). Also runs
+#                     WarpStream's built-in, Confluent-compatible Schema
+#                     Registry on port 9094.
 #   kafka-ui        - Kafbat UI (open-source "Control Center"-style UI)
 #   redpanda-console- Redpanda Console (second UI, excellent message viewer)
 #   kafka-cli       - Apache Kafka CLI tools (kafka-topics.sh, producers, ...)
+#   schema-tools    - Confluent Avro / Protobuf console
+#                     producers & consumers wired to the Schema Registry
 #   init-topics     - One-shot job that creates demo topics and sample data
+#   init-schemas    - One-shot job that registers schemas and seeds Avro data
 #
 # Bring up:   docker compose up -d
 # Tear down:  docker compose down -v
@@ -17,6 +22,7 @@ name: warpstream-local
 
 x-warpstream-image: &warpstream-image public.ecr.aws/warpstream-labs/warpstream_agent:latest
 x-kafka-image: &kafka-image apache/kafka:3.9.1
+x-schema-tools-image: &schema-tools-image confluentinc/cp-schema-registry:7.9.1
 
 networks:
   warpstream-net:
@@ -42,6 +48,7 @@ services:
     ports:
       - "${WARPSTREAM_KAFKA_PORT:-9092}:9092"   # Kafka protocol
       - "${WARPSTREAM_HTTP_PORT:-8090}:8080"    # Agent HTTP (status / metrics)
+      - "${SCHEMA_REGISTRY_PORT:-9094}:9094"    # Schema Registry REST API
     networks:
       - warpstream-net
     restart: unless-stopped
@@ -77,6 +84,7 @@ services:
     environment:
       KAFKA_CLUSTERS_0_NAME: warpstream-playground
       KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: warpstream:9092
+      KAFKA_CLUSTERS_0_SCHEMAREGISTRY: http://warpstream:9094
       DYNAMIC_CONFIG_ENABLED: "true"
       # WarpStream is stateless/diskless: there is no ZooKeeper/KRaft or JMX to
       # connect to, so only the Kafka protocol is configured.
@@ -97,6 +105,8 @@ services:
       - "${REDPANDA_CONSOLE_PORT:-8082}:8080"
     environment:
       KAFKA_BROKERS: warpstream:9092
+      SCHEMAREGISTRY_ENABLED: "true"
+      SCHEMAREGISTRY_URLS: http://warpstream:9094
     networks:
       - warpstream-net
     restart: unless-stopped
@@ -115,6 +125,47 @@ services:
     volumes:
       - ./scripts:/scripts:ro
     working_dir: /opt/kafka/bin
+    entrypoint: ["sleep", "infinity"]
+    networks:
+      - warpstream-net
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
+  # One-shot init job: register schemas in the Schema Registry and produce
+  # Avro-encoded sample records (runs after init-topics has created topics)
+  # ---------------------------------------------------------------------------
+  init-schemas:
+    image: *schema-tools-image
+    container_name: warpstream-init-schemas
+    depends_on:
+      init-topics:
+        condition: service_completed_successfully
+    environment:
+      BOOTSTRAP: warpstream:9092
+      SCHEMA_REGISTRY_URL: http://warpstream:9094
+    volumes:
+      - ./scripts:/scripts:ro
+      - ./schemas:/schemas:ro
+    entrypoint: ["/bin/bash", "/scripts/init-schemas.sh"]
+    networks:
+      - warpstream-net
+    restart: "no"
+
+  # ---------------------------------------------------------------------------
+  # Schema-aware CLI toolbox: kafka-avro-console-producer/consumer,
+  # kafka-protobuf-console-producer/consumer, curl for the Schema Registry API
+  # ---------------------------------------------------------------------------
+  schema-tools:
+    image: *schema-tools-image
+    container_name: schema-tools
+    depends_on:
+      - warpstream
+    environment:
+      BOOTSTRAP: warpstream:9092
+      SCHEMA_REGISTRY_URL: http://warpstream:9094
+    volumes:
+      - ./scripts:/scripts:ro
+      - ./schemas:/schemas:ro
     entrypoint: ["sleep", "infinity"]
     networks:
       - warpstream-net

@@ -1,16 +1,19 @@
 # WarpStream (Kafka-compatible) local test stack
 
 A Docker Compose environment for testing writes to Kafka topics on **WarpStream**, with a
-web UI (like Confluent Control Center) where you can view topic configuration and inspect
-messages.
+**Schema Registry** for Avro and Protobuf, and a web UI (like Confluent Control Center)
+where you can view topic configuration, schemas and messages.
 
 | Service            | What it is                                                         | URL / address                          |
 |--------------------|--------------------------------------------------------------------|----------------------------------------|
 | `warpstream`       | WarpStream Agent in **playground** mode (the Kafka "broker")       | `warpstream:9092` (in Docker), `localhost:9092` (host) |
+| (Schema Registry)  | WarpStream's **built-in Schema Registry**, run by the same agent. It has a Confluent-compatible REST API and supports **Avro and Protobuf** | `http://warpstream:9094` (in Docker), http://localhost:9094 (host) |
 | `kafka-ui`         | [Kafbat UI](https://github.com/kafbat/kafka-ui): topics, configs, partitions, consumer groups, message browser, produce from the browser | http://localhost:8081 |
 | `redpanda-console` | [Redpanda Console](https://github.com/redpanda-data/console): a second UI with a strong message inspector (filters, JSON/Avro/Protobuf decoding) | http://localhost:8082 |
 | `kafka-cli`        | Apache Kafka 3.9 CLI tools (`kafka-topics.sh`, console producer/consumer, ...) | `docker compose exec kafka-cli ...` |
+| `schema-tools`     | Confluent `kafka-avro-console-*` / `kafka-protobuf-console-*` tools plus `curl`, preset to use the registry | `docker compose exec schema-tools ...` |
 | `init-topics`      | One-shot job that creates demo topics and writes sample messages   | runs once and exits                    |
+| `init-schemas`     | One-shot job that registers demo schemas and writes Avro and Protobuf records | runs once after `init-topics`  |
 | (agent HTTP)       | WarpStream agent status/metrics endpoint                           | http://localhost:8090/v1/status        |
 
 > **Why not Confluent Control Center?** Control Center needs a Confluent Platform license
@@ -25,11 +28,12 @@ messages.
 ## 1. How it works
 
 ```
- ┌────────────┐   Kafka protocol   ┌──────────────────────┐  metadata (HTTPS)  ┌─────────────────────┐
- │ kafka-ui   │ ─────────────────▶ │  warpstream (agent)  │ ─────────────────▶ │ WarpStream Cloud    │
- │ console    │   warpstream:9092  │  playground mode     │                    │ playground control  │
- │ kafka-cli  │                    │  data → local disk   │                    │ plane (temporary)   │
- └────────────┘                    └──────────────────────┘                    └─────────────────────┘
+ ┌──────────────┐  Kafka  :9092     ┌──────────────────────┐  metadata (HTTPS)  ┌─────────────────────┐
+ │ kafka-ui     │ ────────────────▶ │  warpstream (agent)  │ ─────────────────▶ │ WarpStream Cloud    │
+ │ console      │                   │  playground mode     │                    │ playground control  │
+ │ kafka-cli    │  Schema Registry  │  ├ Kafka agent       │                    │ plane (temporary)   │
+ │ schema-tools │ ────────────────▶ │  └ Schema Registry   │                    │                     │
+ └──────────────┘  REST  :9094      └──────────────────────┘                    └─────────────────────┘
 ```
 
 * `warpstream playground` starts an agent that keeps record data in local storage inside
@@ -37,6 +41,10 @@ messages.
   metadata. You don't need an account, but the machine **needs outbound internet access**.
 * Playground clusters are **ephemeral and rate-limited**. Use them for functional testing,
   not benchmarks. Data is lost when the container is removed.
+* `playground` also creates a **WarpStream Schema Registry** cluster and serves it from the
+  same agent on port `9094`. Its REST API is compatible with Confluent Schema Registry, so
+  Confluent serializers, Kafbat UI and Redpanda Console work with it unchanged. You don't
+  need a separate Schema Registry container.
 * Like a real broker, WarpStream advertises a single hostname to clients. This stack
   advertises `warpstream`, so every container on the `warpstream-net` network connects
   without extra setup.
@@ -47,13 +55,14 @@ messages.
 
 * Docker Engine 24+ (or Docker Desktop) with Docker Compose v2 (`docker compose`)
 * Outbound HTTPS access to `*.warpstream.com` (playground control plane)
-* Free host ports: `9092`, `8090`, `8081`, `8082`. You can change them in [`.env`](.env):
+* Free host ports: `9092`, `9094`, `8090`, `8081`, `8082`. You can change them in [`.env`](.env):
 
   ```dotenv
   WARPSTREAM_KAFKA_PORT=9092
   WARPSTREAM_HTTP_PORT=8090   # agent listens on 8080 inside the container
   KAFKA_UI_PORT=8081
   REDPANDA_CONSOLE_PORT=8082
+  SCHEMA_REGISTRY_PORT=9094
   ```
 
 ---
@@ -64,21 +73,26 @@ messages.
 docker compose up -d
 ```
 
-Check status. Expect `init-topics` to show `Exited (0)` and everything else `Up`:
+Check status. Expect `init-topics` and `init-schemas` to show `Exited (0)` and everything
+else `Up`:
 
 ```bash
 docker compose ps -a
 ```
 
-Watch the topic initialisation:
+Watch the initialisation:
 
 ```bash
-docker compose logs -f init-topics
+docker compose logs -f init-topics init-schemas
 ```
 
-You should see `orders` (6 partitions, `retention.ms=86400000`), `customers` (3 partitions,
-`cleanup.policy=compact`) and `events.raw` (1 partition) created, then 20 + 5 sample
-messages written.
+You should see:
+
+* `orders` (6 partitions, `retention.ms=86400000`), `customers` (3 partitions,
+  `cleanup.policy=compact`) and `events.raw` (1 partition), with 20 + 5 plain JSON messages
+* `orders-avro` (3 partitions) and `customers-proto` (1 partition)
+* Schemas registered as `orders-avro-value` (Avro, id 1, compatibility `BACKWARD`) and
+  `customers-proto-value` (Protobuf, id 2), then 10 Avro and 3 Protobuf records written
 
 > For the first ~10 seconds the agent logs show `metadata error, retrying` /
 > `no agents available in discovery` while it registers with the playground. That's normal.
@@ -99,19 +113,27 @@ docker compose logs warpstream | grep "developer console"
 ### Kafbat UI: http://localhost:8081
 
 1. Pick the cluster **warpstream-playground**.
-2. **Topics** lists `orders`, `customers` and `events.raw`. Click a topic to see:
+2. **Topics** lists the demo topics. Click a topic to see:
    * **Overview**: partitions, offsets, message count
    * **Messages**: browse or search records, with key, value, headers, partition, offset and timestamp
    * **Settings**: topic configuration (`retention.ms`, `cleanup.policy`, ...)
    * **Consumers**: consumer groups and lag
 3. **Produce Message** (top right of a topic) writes a test record from the browser.
 4. **+ Add a Topic** creates topics with custom partitions and configs.
+5. **Schema Registry** (left menu) lists subjects, versions, schema text and compatibility
+   level. You can also create or evolve schemas there.
+6. To read Avro or Protobuf topics (`orders-avro`, `customers-proto`), open **Messages** and
+   set **Value Serde** to **`SchemaRegistry`**. Kafbat may default to `String`, which shows
+   the raw binary.
 
 ### Redpanda Console: http://localhost:8082
 
 * **Topics → orders → Messages** opens the message inspector with JSON pretty-printing and
   JavaScript filters (for example `return value.amount > 100`).
 * The **Configuration** tab shows every topic config.
+* **Schema Registry** (left menu) lists subjects, versions and compatibility. Avro and
+  Protobuf messages in `orders-avro` and `customers-proto` are decoded automatically
+  using the registry.
 * Topics named `__ws_events__...` are WarpStream internal event topics (agent logs and
   metrics). You can hide them with the *Hide internal topics* toggle.
 
@@ -171,7 +193,116 @@ Refresh the topic in the UI to see each change.
 
 ---
 
-## 6. Connect applications running on your host (outside Docker)
+## 6. Schema Registry
+
+WarpStream's Schema Registry is served by the agent at **http://localhost:9094** (host)
+or **http://warpstream:9094** (containers). It implements the Confluent Schema Registry REST
+API, so use it anywhere a `schema.registry.url` is expected.
+
+> **Supported formats: `AVRO` and `PROTOBUF`.** JSON Schema isn't supported: registering a
+> `JSON` schema returns `422 schema type JSON not supported`. Check with
+> `curl localhost:9094/schemas/types`.
+
+Demo schemas live in [`schemas/`](schemas):
+
+| File | Format | Subject | Topic |
+|---|---|---|---|
+| [`schemas/order.avsc`](schemas/order.avsc) | Avro | `orders-avro-value` | `orders-avro` |
+| [`schemas/customer.proto`](schemas/customer.proto) | Protobuf | `customers-proto-value` | `customers-proto` |
+
+Subjects follow the default **TopicNameStrategy** (`<topic>-key` / `<topic>-value`).
+
+### REST API examples (from the host)
+
+**List subjects / supported types**
+
+```bash
+curl -s localhost:9094/subjects
+```
+
+```bash
+curl -s localhost:9094/schemas/types
+```
+
+**Get the latest version of a subject**
+
+```bash
+curl -s localhost:9094/subjects/orders-avro-value/versions/latest
+```
+
+**Register a new schema**
+
+```bash
+curl -s -X POST -H "Content-Type: application/vnd.schemaregistry.v1+json" --data '{"schema":"{\"type\":\"record\",\"name\":\"Payment\",\"fields\":[{\"name\":\"id\",\"type\":\"string\"},{\"name\":\"amount\",\"type\":\"double\"}]}"}' localhost:9094/subjects/payments-value/versions
+```
+
+**Test compatibility before evolving a schema.** This candidate adds a field with no default,
+which breaks `BACKWARD`, so the response is `{"is_compatible":false}`:
+
+```bash
+curl -s -X POST -H "Content-Type: application/vnd.schemaregistry.v1+json" --data '{"schema":"{\"type\":\"record\",\"name\":\"Order\",\"namespace\":\"com.example.orders\",\"fields\":[{\"name\":\"orderId\",\"type\":\"long\"},{\"name\":\"newField\",\"type\":\"string\"}]}"}' localhost:9094/compatibility/subjects/orders-avro-value/versions/latest
+```
+
+**Get / set compatibility**
+
+```bash
+curl -s localhost:9094/config/orders-avro-value
+```
+
+```bash
+curl -s -X PUT -H "Content-Type: application/vnd.schemaregistry.v1+json" --data '{"compatibility":"FULL"}' localhost:9094/config/orders-avro-value
+```
+
+### Produce and consume with schemas
+
+The `schema-tools` container has the Confluent schema-aware console clients and the schema
+files mounted at `/schemas`.
+
+**Produce Avro** (one JSON-encoded record per line, Ctrl-C to exit)
+
+```bash
+docker compose exec -it schema-tools kafka-avro-console-producer --bootstrap-server warpstream:9092 --topic orders-avro --property schema.registry.url=http://warpstream:9094 --property value.schema.file=/schemas/order.avsc
+```
+
+Sample input line:
+
+```json
+{"orderId":101,"customerId":"cust-9","amount":42.5,"currency":"EUR","status":"PAID","createdAt":1765700000000}
+```
+
+**Consume Avro (decoded)**
+
+```bash
+docker compose exec schema-tools kafka-avro-console-consumer --bootstrap-server warpstream:9092 --topic orders-avro --from-beginning --property schema.registry.url=http://warpstream:9094 --property print.key=true --key-deserializer org.apache.kafka.common.serialization.StringDeserializer --timeout-ms 10000
+```
+
+**Produce / consume Protobuf**
+
+```bash
+docker compose exec -it schema-tools kafka-protobuf-console-producer --bootstrap-server warpstream:9092 --topic customers-proto --property schema.registry.url=http://warpstream:9094 --property value.schema.file=/schemas/customer.proto
+```
+
+```bash
+docker compose exec schema-tools kafka-protobuf-console-consumer --bootstrap-server warpstream:9092 --topic customers-proto --from-beginning --property schema.registry.url=http://warpstream:9094 --timeout-ms 10000
+```
+
+By default the Confluent producers **auto-register** the schema if it's new. To enforce
+"register first, then produce" (common in production), add
+`--property auto.register.schemas=false --property use.latest.version=true`, which is what
+`init-schemas.sh` does.
+
+### Application client settings
+
+```properties
+bootstrap.servers=localhost:9092
+schema.registry.url=http://localhost:9094
+key.serializer=org.apache.kafka.common.serialization.StringSerializer
+value.serializer=io.confluent.kafka.serializers.KafkaAvroSerializer   # or ...protobuf.KafkaProtobufSerializer
+```
+
+---
+
+## 7. Connect applications running on your host (outside Docker)
 
 The agent advertises the hostname `warpstream`. A client on your host that bootstraps from
 `localhost:9092` gets `warpstream:9092` back in the metadata response, so your machine must
@@ -213,28 +344,34 @@ WarpStream writes to object storage in batches, so latency profiles differ from 
 
 ---
 
-## 7. Health checks and troubleshooting
+## 8. Health checks and troubleshooting
 
 | Check | Command |
 |---|---|
 | Agent alive | `curl -s localhost:8090/v1/status` |
 | Broker reachable | `docker compose exec kafka-cli kafka-broker-api-versions.sh --bootstrap-server warpstream:9092 \| head -1` |
+| Schema Registry up | `curl -s localhost:9094/subjects` |
 | Agent logs | `docker compose logs -f warpstream` |
 | Re-run topic seeding | `docker compose up init-topics` (idempotent: uses `--if-not-exists`) |
+| Re-run schema seeding | `docker compose up init-schemas` (re-registering an identical schema returns the same id) |
 
 | Symptom | Cause / fix |
 |---|---|
 | `Bind for 0.0.0.0:8080 failed: port is already allocated` | Another service uses the port. Change it in `.env`. |
 | UI shows the cluster offline right after startup | The agent is still registering with the playground. Wait 10–20 s and refresh. |
 | `init-topics` exits with code 1 | No outbound internet, or the playground control plane is unreachable. Check `docker compose logs warpstream`. |
-| Host client hangs or fails with `warpstream: nodename nor servname provided` | Add `127.0.0.1 warpstream` to `/etc/hosts` (section 6). |
+| Host client hangs or fails with `warpstream: nodename nor servname provided` | Add `127.0.0.1 warpstream` to `/etc/hosts` (section 7). |
+| `422 schema type JSON not supported` | WarpStream Schema Registry supports Avro and Protobuf only. Use one of those. |
+| `409` / `is_compatible: false` when registering | The new schema breaks the subject's compatibility level. Add defaults, or change the level with `PUT /config/<subject>`. |
+| Kafbat shows Avro or Protobuf values as garbled text | Set **Value Serde** to `SchemaRegistry` in the Messages tab. |
+| `init-schemas` stays in `Created` | It waits for `init-topics` to succeed. Check `docker compose logs init-topics`. |
 | `Kafka Error 56 ... agentpool 500` repeated for minutes | Transient playground control-plane issue. Restart with `docker compose restart warpstream`. |
 
 ---
 
-## 8. Tear down
+## 9. Tear down
 
-Stop and remove containers and the network. Playground data is discarded.
+Stop and remove containers and the network. Playground data and schemas are discarded.
 
 ```bash
 docker compose down -v
@@ -242,7 +379,7 @@ docker compose down -v
 
 ---
 
-## 9. Going beyond the playground
+## 10. Going beyond the playground
 
 Playground mode is for quick tests. For a persistent cluster:
 
@@ -264,6 +401,11 @@ Playground mode is for quick tests. For a persistent cluster:
 
 The UIs and CLI need no changes because they still connect to `warpstream:9092`.
 
+For Schema Registry outside the playground, create a **Schema Registry** virtual cluster in
+the WarpStream console and run a Schema Registry agent for it (see WarpStream's Schema
+Registry docs). Then point `KAFKA_CLUSTERS_0_SCHEMAREGISTRY`, `SCHEMAREGISTRY_URLS` and
+`SCHEMA_REGISTRY_URL` in `docker-compose.yml` at that agent.
+
 ---
 
 ## Files
@@ -272,8 +414,12 @@ The UIs and CLI need no changes because they still connect to `warpstream:9092`.
 .
 ├── docker-compose.yml     # the stack
 ├── .env                   # host port overrides
+├── schemas/
+│   ├── order.avsc         # Avro schema   -> subject orders-avro-value
+│   └── customer.proto     # Protobuf      -> subject customers-proto-value
 ├── scripts/
 │   ├── init-topics.sh     # waits for agent, creates demo topics, seeds data
+│   ├── init-schemas.sh    # registers schemas, sets compatibility, seeds Avro/Protobuf data
 │   └── produce.sh         # produce N sample JSON messages to a topic
 └── README.md
 ```
