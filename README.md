@@ -322,7 +322,9 @@ be able to resolve that name. Add it to your hosts file once:
 echo "127.0.0.1 warpstream" | sudo tee -a /etc/hosts
 ```
 
-Then point any Kafka client (Java, librdkafka, kcat, Striim, Kafka Connect, ...) at:
+Then point any Kafka client (Java, librdkafka, kcat, Striim, Kafka Connect, ...) on **this
+machine** at the settings below. For clients on **another machine**, such as Striim on an
+AWS VM, see [section 8](#8-connect-striim-or-any-client-on-a-remote-vm-eg-aws-ec2).
 
 ```
 bootstrap.servers=localhost:9092      # or warpstream:9092
@@ -354,7 +356,157 @@ WarpStream writes to object storage in batches, so latency profiles differ from 
 
 ---
 
-## 8. Health checks and troubleshooting
+## 8. Connect Striim (or any client) on a remote VM, e.g. AWS EC2
+
+### Symptom
+
+When you test a Striim Kafka connection profile, it fails with:
+
+```
+Connection Failed
+Root Cause: Connection timeout without authentication. This typically indicates
+network connectivity issues or broker unavailability
+```
+
+Other clients report `UnknownHostException: warpstream`,
+`Error connecting to node warpstream:9092`, or
+`Topic ... not present in metadata after 60000 ms`.
+
+### Why it happens
+
+A Kafka client connects in **two steps**:
+
+1. It contacts the **bootstrap** address you configured (for example `<some-ip>:9092`).
+2. The broker replies with **the address to use from now on**, and the client reconnects
+   there for every produce and fetch.
+
+WarpStream always replies **`warpstream:9092`**. A remote VM usually fails in one of two
+independent ways, and **both** must be fixed:
+
+| Problem | Why |
+|---|---|
+| **Name** | The VM can't resolve `warpstream`, so step 2 fails and the client times out. |
+| **Route** | The VM can't reach the Docker host at all. A laptop behind a home or office router can't be reached from AWS, whatever the name resolves to. |
+
+> **Why not advertise an IP instead of `warpstream`?** The agent also uses the advertised
+> name for an internal self-check on port **8080**. If host port 8080 isn't the agent's
+> (this stack publishes it on `8090`, and 8080 is often taken), the agent crashes with
+> `failed to reach itself after 10 attempts ... got 404`. Keep advertising `warpstream`
+> and make that name resolve on each remote client.
+
+### Option A: quick test from a laptop, using a reverse SSH tunnel
+
+No AWS changes needed. The laptop opens the connection out to the VM, and the VM reaches
+the laptop's ports back through it.
+
+1. **On the laptop** running this stack, open a reverse tunnel and keep it running:
+
+   ```bash
+   ssh -N -o ServerAliveInterval=30 -R 9092:localhost:9092 -R 8081:localhost:8081 ec2-user@<striim-vm-address>
+   ```
+
+2. **On the Striim VM**, point the advertised name at the tunnel:
+
+   ```bash
+   echo "127.0.0.1 warpstream" | sudo tee -a /etc/hosts
+   ```
+
+3. Configure Striim (see [Striim settings](#striim-settings)) with
+   Schema Registry URL `http://localhost:8081`.
+
+Caveats:
+
+* This needs SSH access from the laptop to the VM (security group inbound 22).
+* The tunnel ports bind to the VM's loopback only. If **Striim runs in a Docker container**
+  on the VM, `127.0.0.1` is the container itself. Run the Striim container with
+  `--network host`, or set `GatewayPorts clientspecified` in the VM's `sshd_config`, use
+  `-R 0.0.0.0:9092:localhost:9092 ...`, and map `warpstream` to the VM's Docker bridge IP.
+* Throughput and latency depend on the laptop's uplink. Use this for functional tests only.
+
+### Option B: run the stack in AWS (recommended)
+
+Run this compose stack on an EC2 instance in the **same VPC** as Striim, or on the Striim
+VM itself.
+
+1. **On the WarpStream EC2 instance** (needs Docker and outbound internet for the playground):
+
+   ```bash
+   git clone https://github.com/vivekmurugesan-striim/kafka-warpstream.git && cd kafka-warpstream && docker compose up -d
+   ```
+
+2. **Security group** of that instance: allow inbound **TCP 9092** (Kafka) and **TCP 8081**
+   (Schema Registry) **only from the Striim VM's security group or private IP**. Kafka here
+   has no authentication, so never open these ports to `0.0.0.0/0`.
+
+3. **On the Striim VM**, map the advertised name to the instance's private IP:
+
+   ```bash
+   echo "<warpstream-ec2-private-ip> warpstream" | sudo tee -a /etc/hosts
+   ```
+
+   If the stack runs on the Striim VM itself, use `127.0.0.1` instead.
+
+4. Configure Striim (below) with Schema Registry URL `http://warpstream:8081`.
+
+> Don't port-forward 9092 or 8081 on a home or office router to make a laptop reachable
+> from AWS. That exposes an unauthenticated Kafka cluster and Schema Registry to the internet.
+
+### Verify from the Striim VM before testing in Striim
+
+Run these on the Striim VM. If all three pass, the Striim connection test will pass too.
+
+**1. Name resolves** (expect the tunnel or EC2 IP):
+
+```bash
+getent hosts warpstream
+```
+
+**2. Kafka port reachable:**
+
+```bash
+nc -vz warpstream 9092
+```
+
+**3. Schema Registry answers** (expect a JSON list such as `["customers-proto-value","orders-avro-value"]`):
+
+```bash
+curl -s http://warpstream:8081/subjects
+```
+
+If the VM has the Kafka CLI tools, this also confirms step 2 of the connection, the
+metadata round trip. Expect a line starting `warpstream:9092 (id: ...) -> (`:
+
+```bash
+kafka-broker-api-versions.sh --bootstrap-server warpstream:9092 | head -1
+```
+
+| Result | Meaning / fix |
+|---|---|
+| `getent` prints nothing | The `/etc/hosts` entry is missing or misspelled on the Striim VM. |
+| `nc` times out | No route: the tunnel is down (Option A), or the security group or NACL blocks 9092 (Option B). |
+| `nc` refused | The route works but nothing listens. Check `docker compose ps` on the WarpStream host, and the `ssh -R` session. |
+| `nc` OK, Striim still times out | Striim was given an IP or other bootstrap address and still can't resolve `warpstream`. Fix the hosts entry on the machine **running the Striim server**, not on the machine running the browser. |
+| `curl` returns 404 or HTML | Something else holds port 8081 on the WarpStream host. See [section 6](#6-schema-registry). |
+
+### Striim settings
+
+Kafka connection profile, KafkaReader or KafkaWriter:
+
+| Property | Value |
+|---|---|
+| Broker Address | `warpstream:9092` |
+| Authentication Type | None (plaintext, no SASL/SSL) |
+| Schema Registry URL (Avro formatter/parser) | `http://warpstream:8081`, or `http://localhost:8081` with Option A |
+| Additional connection config (optional) | `{"request.timeout.ms":"60000"}` |
+
+WarpStream's produce latency is hundreds of milliseconds, not single-digit. A longer
+`request.timeout.ms` and larger batches (`linger.ms`, `batch.size`) suit it better than
+Apache Kafka defaults. Timeouts won't fix name or route problems, though, so pass the
+three checks above first.
+
+---
+
+## 9. Health checks and troubleshooting
 
 | Check | Command |
 |---|---|
@@ -372,6 +524,8 @@ WarpStream writes to object storage in batches, so latency profiles differ from 
 | UI shows the cluster offline right after startup | The agent is still registering with the playground. Wait 10–20 s and refresh. |
 | `init-topics` exits with code 1 | No outbound internet, or the playground control plane is unreachable. Check `docker compose logs warpstream`. |
 | Host client hangs or fails with `warpstream: nodename nor servname provided` | Add `127.0.0.1 warpstream` to `/etc/hosts` (section 7). |
+| Striim: `Connection timeout without authentication` / remote client `UnknownHostException: warpstream` | The remote machine can't resolve or reach `warpstream:9092`. See [section 8](#8-connect-striim-or-any-client-on-a-remote-vm-eg-aws-ec2). |
+| Agent crashes with `failed to reach itself after 10 attempts ... got 404` | The advertised hostname was changed from `warpstream`. Revert it, and make remote clients resolve `warpstream` instead (section 8). |
 | `422 schema type JSON not supported` | WarpStream Schema Registry supports Avro and Protobuf only. Use one of those. |
 | `409` / `is_compatible: false` when registering | The new schema breaks the subject's compatibility level. Add defaults, or change the level with `PUT /config/<subject>`. |
 | Kafbat shows Avro or Protobuf values as garbled text | Set **Value Serde** to `SchemaRegistry` in the Messages tab. |
@@ -380,7 +534,7 @@ WarpStream writes to object storage in batches, so latency profiles differ from 
 
 ---
 
-## 9. Tear down
+## 10. Tear down
 
 Stop and remove containers and the network. Playground data and schemas are discarded.
 
@@ -390,7 +544,7 @@ docker compose down -v
 
 ---
 
-## 10. Going beyond the playground
+## 11. Going beyond the playground
 
 Playground mode is for quick tests. For a persistent cluster:
 
