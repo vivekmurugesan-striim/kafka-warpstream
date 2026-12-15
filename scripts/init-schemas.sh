@@ -4,7 +4,7 @@
 # Note: WarpStream's Schema Registry supports AVRO and PROTOBUF (not JSON Schema).
 set -euo pipefail
 
-SR="${SCHEMA_REGISTRY_URL:-http://warpstream:9094}"
+SR="${SCHEMA_REGISTRY_URL:-http://warpstream:8081}"
 BOOTSTRAP="${BOOTSTRAP:-warpstream:9092}"
 CT="Content-Type: application/vnd.schemaregistry.v1+json"
 
