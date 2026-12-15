@@ -5,7 +5,7 @@
 #                     broker; data stored on local disk, metadata in a free,
 #                     temporary WarpStream Cloud playground cluster). Also runs
 #                     WarpStream's built-in, Confluent-compatible Schema
-#                     Registry on port 9094.
+#                     Registry on the standard port 8081.
 #   kafka-ui        - Kafbat UI (open-source "Control Center"-style UI)
 #   redpanda-console- Redpanda Console (second UI, excellent message viewer)
 #   kafka-cli       - Apache Kafka CLI tools (kafka-topics.sh, producers, ...)
@@ -45,10 +45,16 @@ services:
       - custom
       - -advertiseHostnameCustom
       - warpstream
+      # Serve the Schema Registry on the conventional Confluent port 8081.
+      # Tableflow's internal HTTP server defaults to 8081, so move it aside.
+      - -schemaRegistryPort
+      - "8081"
+      - -tableflowInternalHTTPPort
+      - "8071"
     ports:
       - "${WARPSTREAM_KAFKA_PORT:-9092}:9092"   # Kafka protocol
       - "${WARPSTREAM_HTTP_PORT:-8090}:8080"    # Agent HTTP (status / metrics)
-      - "${SCHEMA_REGISTRY_PORT:-9094}:9094"    # Schema Registry REST API
+      - "${SCHEMA_REGISTRY_PORT:-8081}:8081"    # Schema Registry REST API
     networks:
       - warpstream-net
     restart: unless-stopped
@@ -72,7 +78,7 @@ services:
 
   # ---------------------------------------------------------------------------
   # Kafbat UI - browse topics, configs, partitions, consumer groups, messages,
-  # and produce messages from the browser.  http://localhost:8081
+  # and produce messages from the browser.  http://localhost:8085
   # ---------------------------------------------------------------------------
   kafka-ui:
     image: ghcr.io/kafbat/kafka-ui:latest
@@ -80,11 +86,11 @@ services:
     depends_on:
       - warpstream
     ports:
-      - "${KAFKA_UI_PORT:-8081}:8080"
+      - "${KAFKA_UI_PORT:-8085}:8080"
     environment:
       KAFKA_CLUSTERS_0_NAME: warpstream-playground
       KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: warpstream:9092
-      KAFKA_CLUSTERS_0_SCHEMAREGISTRY: http://warpstream:9094
+      KAFKA_CLUSTERS_0_SCHEMAREGISTRY: http://warpstream:8081
       DYNAMIC_CONFIG_ENABLED: "true"
       # WarpStream is stateless/diskless: there is no ZooKeeper/KRaft or JMX to
       # connect to, so only the Kafka protocol is configured.
@@ -106,7 +112,7 @@ services:
     environment:
       KAFKA_BROKERS: warpstream:9092
       SCHEMAREGISTRY_ENABLED: "true"
-      SCHEMAREGISTRY_URLS: http://warpstream:9094
+      SCHEMAREGISTRY_URLS: http://warpstream:8081
     networks:
       - warpstream-net
     restart: unless-stopped
@@ -142,7 +148,7 @@ services:
         condition: service_completed_successfully
     environment:
       BOOTSTRAP: warpstream:9092
-      SCHEMA_REGISTRY_URL: http://warpstream:9094
+      SCHEMA_REGISTRY_URL: http://warpstream:8081
     volumes:
       - ./scripts:/scripts:ro
       - ./schemas:/schemas:ro
@@ -162,7 +168,7 @@ services:
       - warpstream
     environment:
       BOOTSTRAP: warpstream:9092
-      SCHEMA_REGISTRY_URL: http://warpstream:9094
+      SCHEMA_REGISTRY_URL: http://warpstream:8081
     volumes:
       - ./scripts:/scripts:ro
       - ./schemas:/schemas:ro

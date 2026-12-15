@@ -52,4 +52,4 @@ echo ">> Seeding sample messages into 'customers'"
 } | "${BIN}/kafka-console-producer.sh" --bootstrap-server "${BOOTSTRAP}" --topic customers \
       --property parse.key=true --property key.separator='|'
 
-echo ">> Done. Open http://localhost:8081 (Kafbat UI) or http://localhost:8082 (Redpanda Console)."
+echo ">> Done. Open http://localhost:8085 (Kafbat UI) or http://localhost:8082 (Redpanda Console)."
