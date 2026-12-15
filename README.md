@@ -639,7 +639,134 @@ three checks above first.
 
 ---
 
-## 9. Health checks and troubleshooting
+## 9. Performance testing and tuning
+
+> **Playground mode is not for benchmarks.** The agent logs *"Playground accounts are
+> heavily ratelimited, do not use for benchmarking"*, and its metadata lives in WarpStream's
+> playground control plane (`regional.metadata.playground.us-east1.gcp.warpstream.com`),
+> possibly far from your VM. Use the numbers below to compare **settings** with each other,
+> not to compare WarpStream with another Kafka in absolute terms.
+
+### Why default Kafka client settings are slow on WarpStream
+
+* WarpStream acknowledges a produce request only after the data is **durably stored** in
+  object storage (local disk in playground) and committed to the control plane. Each
+  request takes hundreds of milliseconds, versus a few milliseconds for a Kafka broker
+  writing to its local disk.
+* The Kafka producer defaults to **16 KB batches** (`batch.size=16384`), **no linger**
+  (`linger.ms=0`; 5 ms from Kafka 4.0) and at most **5 in-flight requests** per
+  connection. With slow requests that caps one partition at a few hundred KB/s.
+* Throughput comes from **bigger batches** and **more partitions written in parallel**.
+  It doesn't come from lower latency.
+
+### Run the benchmark
+
+[`scripts/perf-test.sh`](scripts/perf-test.sh) runs `kafka-producer-perf-test.sh` in
+three scenarios and prints a summary table. It creates and then deletes its own topics.
+
+| Scenario | Producer settings | Partitions |
+|---|---|---|
+| A | Kafka defaults | 1 |
+| B | Tuned batching (`linger.ms=100 batch.size=1048576 buffer.memory=268435456 max.request.size=16777216 compression.type=lz4`) | 1 |
+| C | Tuned batching | `PARTITIONS` (12) |
+
+**Against this stack:**
+
+```bash
+docker compose exec kafka-cli bash /scripts/perf-test.sh
+```
+
+**Against another cluster**, e.g. Confluent on the same VM, for a like-for-like baseline
+(run from the repo root on a Linux host):
+
+```bash
+docker run --rm --network host -v "$PWD/scripts:/scripts:ro" -e BOOTSTRAP=localhost:9092 apache/kafka:3.9.1 bash /scripts/perf-test.sh
+```
+
+**Tune the run with environment variables:**
+
+```bash
+docker compose exec -e RECORDS=500000 -e RECORD_SIZE=1024 -e PARTITIONS=24 -e SCENARIOS=BC kafka-cli bash /scripts/perf-test.sh
+```
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `BOOTSTRAP` | `warpstream:9092` | Bootstrap servers |
+| `RECORD_SIZE` | `300` | Bytes per record. Match your real average message size |
+| `BASELINE_RECORDS` | `20000` | Records for scenario A (slow, so kept small) |
+| `RECORDS` | `200000` | Records for scenarios B and C |
+| `PARTITIONS` | `12` | Partitions for scenario C |
+| `ACKS` | `all` | Producer `acks` |
+| `TUNED_PROPS` | see table above | Producer properties for B and C |
+| `SCENARIOS` | `ABC` | Which scenarios to run |
+| `CLEANUP` | `true` | Delete the benchmark topics afterwards |
+
+**Example results**: laptop → playground (`us-east1`), 300 B records, `acks=all`.
+Absolute numbers vary between runs and are limited by the playground; the ratios are the
+point.
+
+| Scenario | records/sec | MB/sec | p99 latency |
+|---|---|---|---|
+| A: defaults, 1 partition | ~420–460 | 0.13 | ~43–47 s (queueing) |
+| B: tuned, 1 partition | ~26,000 | 7.5 | ~6 s |
+| C: tuned, 12 partitions, 200k records | ~45,000 | 12.8 | ~3.6 s |
+| C: tuned, 12 partitions, 500k records | ~103,000 | 29.4 | ~2.8 s |
+
+Tuning alone gives a **~60× speedup** on a single partition, and adding partitions
+multiplies that. Longer runs score higher because the producer ramp-up is amortised.
+
+### Applying this to Striim (KafkaWriter)
+
+Roughly in order of impact:
+
+1. **Producer batching.** Pass the tuned properties to the KafkaWriter through its
+   **`KafkaConfig`** property. Check the property and value separators in your Striim
+   version's KafkaWriter docs.
+
+   ```
+   linger.ms=100
+   batch.size=1048576
+   buffer.memory=268435456
+   max.request.size=16777216
+   compression.type=lz4
+   ```
+
+2. **Partitions and parallel writes.** Pre-create the target topic with several partitions
+   instead of `AutoCreateTopic`. Keep `PartitionKey: 'UseMessageKey'` so per-key ordering
+   is preserved, and raise the KafkaWriter's **`ParallelThreads`**.
+
+   ```bash
+   docker compose exec kafka-cli kafka-topics.sh --bootstrap-server warpstream:9092 --create --topic TransPerfTest --partitions 12
+   ```
+
+3. **Commit less often.** Each `CommitPolicy` commit waits for all in-flight data, which
+   costs about one produce round trip on WarpStream. `EventCount=10000;Interval=15s`
+   stalls the pipeline very often. Try `EventCount=500000;Interval=30s` and trade off
+   against how much data is replayed after a failure.
+
+4. **Keep the comparison like for like.** Use the same reader settings (`FetchSize`,
+   `ParallelThreads`, partition-aware read), the same `Serializer`, and the same topic
+   partition count for both clusters.
+
+### What a fair comparison with Apache Kafka or Confluent needs
+
+| | This playground stack | Production-like WarpStream test |
+|---|---|---|
+| Cluster | Playground: rate-limited, temporary | **BYOC** virtual cluster (see [section 12](#12-going-beyond-the-playground)) |
+| Control plane | `us-east1` (GCP) | Region closest to the VM |
+| Storage | Local disk in the container | **S3 bucket in the same region** as the agents (S3 Express One Zone for lower latency) |
+| Agent resources | Shares a VM with the database and Striim | Dedicated vCPUs and memory, ideally a separate instance |
+| Durability | Ack after durable write | Same. Compare against a **replicated** Kafka cluster (`acks=all`, RF=3), not a single local broker |
+
+S3 doesn't make WarpStream faster than the playground's local disk; it adds latency.
+What a BYOC + S3 setup removes are the playground's rate limits and remote control
+plane, so you measure what you'd run in production. Expect produce latency of a few
+hundred milliseconds even then. Report **throughput, p50/p99 end-to-end latency and
+cost per GB** together.
+
+---
+
+## 10. Health checks and troubleshooting
 
 | Check | Command |
 |---|---|
@@ -662,12 +789,13 @@ three checks above first.
 | `422 schema type JSON not supported` | WarpStream Schema Registry supports Avro and Protobuf only. Use one of those. |
 | `409` / `is_compatible: false` when registering | The new schema breaks the subject's compatibility level. Add defaults, or change the level with `PUT /config/<subject>`. |
 | Kafbat shows Avro or Protobuf values as garbled text | Set **Value Serde** to `SchemaRegistry` in the Messages tab. |
+| Striim / producer throughput far below Kafka (e.g. hundreds of records/s) | Default producer batching on few partitions, plus playground limits. See [section 9](#9-performance-testing-and-tuning). |
 | `init-schemas` stays in `Created` | It waits for `init-topics` to succeed. Check `docker compose logs init-topics`. |
 | `Kafka Error 56 ... agentpool 500` repeated for minutes | Transient playground control-plane issue. Restart with `docker compose restart warpstream`. |
 
 ---
 
-## 10. Tear down
+## 11. Tear down
 
 Stop and remove containers and the network. Playground data and schemas are discarded.
 
@@ -677,7 +805,7 @@ docker compose down -v
 
 ---
 
-## 11. Going beyond the playground
+## 12. Going beyond the playground
 
 Playground mode is for quick tests. For a persistent cluster:
 
@@ -718,6 +846,7 @@ Registry docs). Then point `KAFKA_CLUSTERS_0_SCHEMAREGISTRY`, `SCHEMAREGISTRY_UR
 ├── scripts/
 │   ├── init-topics.sh     # waits for agent, creates demo topics, seeds data
 │   ├── init-schemas.sh    # registers schemas, sets compatibility, seeds Avro/Protobuf data
+│   ├── perf-test.sh       # producer benchmark: defaults vs tuned batching vs partitions
 │   └── produce.sh         # produce N sample JSON messages to a topic
 └── README.md
 ```
