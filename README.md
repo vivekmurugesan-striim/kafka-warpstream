@@ -358,6 +358,9 @@ WarpStream writes to object storage in batches, so latency profiles differ from 
 
 ## 8. Connect Striim (or any client) on a remote VM, e.g. AWS EC2
 
+> Striim and WarpStream on the **same VM**? Skip to
+> [Option C](#option-c-striim-and-warpstream-on-the-same-vm).
+
 ### Symptom
 
 When you test a Striim Kafka connection profile, it fails with:
@@ -450,6 +453,136 @@ VM itself.
 
 > Don't port-forward 9092 or 8081 on a home or office router to make a laptop reachable
 > from AWS. That exposes an unauthenticated Kafka cluster and Schema Registry to the internet.
+
+### Option C: Striim and WarpStream on the same VM
+
+With both on one VM there's no route problem, because Docker publishes WarpStream's ports
+on the VM itself. Only the **name** needs fixing. First check how Striim runs:
+
+**Striim as a process on the VM** (a `java` process, typically under `/opt/striim`):
+
+```bash
+ps -ef | grep -i [s]triim
+```
+
+**Striim in a Docker container** (a container appears here):
+
+```bash
+docker ps --format '{{.Names}}\t{{.Image}}' | grep -i striim
+```
+
+#### C1: Striim installed directly on the VM
+
+Point the advertised name at localhost:
+
+```bash
+echo "127.0.0.1 warpstream" | sudo tee -a /etc/hosts
+```
+
+| Property | Value |
+|---|---|
+| Broker Address | `warpstream:9092`, or `localhost:9092` (this now works too) |
+| Authentication Type | None |
+| Schema Registry URL | `http://localhost:8081` |
+
+You don't need to restart Striim; the JVM picks up the new hosts entry on the next lookup.
+
+#### C2: Striim running in a Docker container on the VM
+
+Inside a container, `127.0.0.1` is the container itself, so the hosts entry above doesn't
+help. Attach the Striim container to the stack's network instead. Docker's DNS then
+resolves `warpstream` directly:
+
+```bash
+docker network connect warpstream-net <striim-container-name>
+```
+
+| Property | Value |
+|---|---|
+| Broker Address | `warpstream:9092` |
+| Authentication Type | None |
+| Schema Registry URL | `http://warpstream:8081` |
+
+`docker network connect` lasts until the container is recreated. If Striim runs from its own
+compose file, make it permanent there (start this stack first so the network exists):
+
+```yaml
+networks:
+  default:
+    name: warpstream-net
+    external: true
+```
+
+#### Watch for port clashes with Striim's built-in Kafka
+
+Striim ships its own Kafka for persistent streams, and it also defaults to port **9092**. If
+it's running, either `warpstream` can't publish 9092, or Striim connects to the wrong
+broker. Check who owns the ports. Expect only `docker-proxy`, not a Striim `java` process:
+
+```bash
+sudo ss -ltnp | grep -E ':(9092|8081)\b'
+```
+
+Also check the stack: `warpstream` should show `0.0.0.0:9092->9092/tcp` and
+`0.0.0.0:8081->8081/tcp`.
+
+```bash
+docker compose ps warpstream
+```
+
+If Striim's Kafka holds 9092, **don't just change WarpStream's host port** (for example
+`WARPSTREAM_KAFKA_PORT=19092`). The broker still tells clients to reconnect to
+`warpstream:9092`, which on this VM is Striim's Kafka, so Striim would bootstrap on 19092 and
+then talk to the wrong broker. Pick one of these instead:
+
+* **Stop Striim's built-in Kafka** if you don't use Striim persistent streams. That frees
+  9092 for WarpStream. Then recreate the stack so it can publish the port:
+
+  ```bash
+  docker compose up -d --force-recreate
+  ```
+
+* **Run Striim in a container on `warpstream-net` (C2).** Containers on that network reach
+  `warpstream:9092` directly and never touch the VM's port 9092, so both Kafkas can coexist.
+  Set WarpStream's host port to something free (for example `WARPSTREAM_KAFKA_PORT=19092`
+  in `.env`) so the stack can start.
+
+> Recreating the `warpstream` container starts a **new playground cluster**, so topics,
+> data and schemas are reset. The init jobs re-create the demo topics and schemas.
+
+#### Verify on the VM
+
+For C2, run these inside the Striim container (`docker exec -it <striim-container-name> bash`).
+
+**1. Name resolves.** Expect `127.0.0.1 warpstream` (C1) or a `172.x.x.x` address (C2):
+
+```bash
+getent hosts warpstream
+```
+
+**2. Kafka port reachable:**
+
+```bash
+nc -vz warpstream 9092
+```
+
+**3. Schema Registry answers** (expect a JSON list of subjects):
+
+```bash
+curl -s http://warpstream:8081/subjects
+```
+
+**4. Full metadata round trip (C1).** This uses a throwaway Kafka CLI container on the host
+network, so the VM doesn't need Kafka tools installed. Expect a line starting
+`warpstream:9092 (id: ...) -> (`:
+
+```bash
+docker run --rm --network host --add-host warpstream:127.0.0.1 apache/kafka:3.9.1 /opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 | head -1
+```
+
+If steps 1–4 pass and Striim's **Test Connection** still times out, Striim is probably
+running in a container (use C2), or it's reaching a different broker on 9092 (see port
+clashes above).
 
 ### Verify from the Striim VM before testing in Striim
 
