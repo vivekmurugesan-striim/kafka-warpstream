@@ -764,36 +764,31 @@ multiplies that. Longer runs score higher because the producer ramp-up is amorti
 
 ### Applying this to Striim (KafkaWriter)
 
-Roughly in order of impact:
+Striim's KafkaWriter does its own batching and keeps only a few small batches in flight per
+writer, so **producer settings in `KafkaConfig` made no measurable difference** in our tests.
+What raised throughput was running several KafkaWriter targets in parallel, with the
+stream split by key. Roughly in order of impact:
 
-1. **Producer batching.** Pass the tuned properties to the KafkaWriter through its
-   **`KafkaConfig`** property. Check the property and value separators in your Striim
-   version's KafkaWriter docs.
-
-   ```
-   linger.ms=100
-   batch.size=1048576
-   buffer.memory=268435456
-   max.request.size=16777216
-   compression.type=lz4
-   ```
-
-2. **Partitions and parallel writes.** Pre-create the target topic with several partitions
-   instead of `AutoCreateTopic`. Keep `PartitionKey: 'UseMessageKey'` so per-key ordering
-   is preserved, and raise the KafkaWriter's **`ParallelThreads`**.
+1. **Split the stream across several KafkaWriter targets.** One routing CQ per writer
+   (`WHERE TO_LONG(s.data[0]) % N = i` on the primary key), each writing to its own
+   `Global.WAEvent` stream and target, all targets writing to the same topic. 4 writers
+   took a pipeline from ~1k to ~4.2k records/s on the test VM.
+2. **Pre-create the topic and set `AutoCreateTopic: false`.** A playground reset or expiry
+   empties the cluster, and auto-create then makes a 1-partition topic. 12 partitions were
+   enough; 48 didn't help.
 
    ```bash
    docker compose exec kafka-cli kafka-topics.sh --bootstrap-server warpstream:9092 --create --topic TransPerfTest --partitions 12
    ```
 
-3. **Commit less often.** Each `CommitPolicy` commit waits for all in-flight data, which
-   costs about one produce round trip on WarpStream. `EventCount=10000;Interval=15s`
-   stalls the pipeline very often. Try `EventCount=500000;Interval=30s` and trade off
-   against how much data is replayed after a failure.
+3. **Keep memory bounded:** about 64 MB `buffer.memory` per writer, and a Striim heap
+   (`-Xmx`) that leaves room for Oracle and the agent, which keeps playground data in RAM.
+4. **Commit less often** (`CommitPolicy: 'EventCount=500000;Interval=30s'`), since each
+   commit waits for in-flight data.
 
-4. **Keep the comparison like for like.** Use the same reader settings (`FetchSize`,
-   `ParallelThreads`, partition-aware read), the same `Serializer`, and the same topic
-   partition count for both clusters.
+The full parameter-by-parameter comparison with a standard Kafka setup, the tested TQL
+pattern and how to find what limits a run are in
+[warpstream-dataflow.md, section 9](warpstream-dataflow.md#9-configuring-a-striim-app-to-write-to-warpstream).
 
 ### Find what limits a pipeline
 
@@ -835,8 +830,9 @@ registry often, however well the producer is tuned. To check:
   `JSONFormatter`) against a new topic with the same partitions. If it is much faster,
   the registry is the limit.
 
-If it is, a BYOC cluster with its control plane in a region near the VM shortens each
-call. For a like-for-like comparison with a Confluent setup that used a local Confluent
+In our Striim runs it wasn't: Striim looked the schema up once and cached it, and no `SR`
+rows appeared during steady writes. If it is in yours, a BYOC cluster with its control
+plane in a region near the VM shortens each call. For a like-for-like comparison with a Confluent setup that used a local Confluent
 Schema Registry, use the same kind of local registry for the WarpStream run too.
 
 ### What a fair comparison with Apache Kafka or Confluent needs
