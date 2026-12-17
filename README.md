@@ -41,6 +41,10 @@ where you can view topic configuration, schemas and messages.
   metadata. You don't need an account, but the machine **needs outbound internet access**.
 * Playground clusters are **ephemeral and rate-limited**. Use them for functional testing,
   not benchmarks. Data is lost when the container is removed.
+* **A playground cluster expires 12 hours after the agent starts.** From then on the agent
+  can't write or read: its logs fill with `401::Unauthorized`, clients time out, and all
+  topics, data and schemas are gone. Recreate the stack to get a new cluster (see
+  [Playground expiry](#playground-expiry-12-hours)).
 * `playground` also creates a **WarpStream Schema Registry** cluster and serves it from the
   same agent on the standard Schema Registry port `8081`. WarpStream's default is `9094`,
   and the compose file changes it with `-schemaRegistryPort 8081`. Its REST API is
@@ -99,6 +103,37 @@ You should see:
 > For the first ~10 seconds the agent logs show `metadata error, retrying` /
 > `no agents available in discovery` while it registers with the playground. That's normal.
 > The init job waits for the agent to be ready.
+
+### Playground expiry (12 hours)
+
+Each playground cluster lives for **12 hours from agent start**. After that the control
+plane rejects the agent (`401::Unauthorized`), and produce, consume and topic commands fail
+or time out. Stopping and starting the agent doesn't bring old data back, because every
+start creates a **new, empty** playground cluster.
+
+**Check how long the current cluster has been up:**
+
+```bash
+docker inspect -f '{{.State.StartedAt}}' warpstream
+```
+
+**Check whether it has already expired** (any count above 0 means it has):
+
+```bash
+docker logs warpstream --since 10m 2>&1 | grep -c '401::Unauthorized'
+```
+
+**Get a fresh cluster.** This recreates the agent and re-runs `init-topics` and
+`init-schemas`:
+
+```bash
+docker compose up -d --force-recreate
+```
+
+Topics you created yourself, such as a Striim target topic, must be created again
+afterwards. To have them created automatically, add them to
+[`scripts/init-topics.sh`](scripts/init-topics.sh). For anything that must run longer
+than 12 hours, use a BYOC cluster (see [section 12](#12-going-beyond-the-playground)).
 
 ### Open the WarpStream developer console (optional)
 
@@ -646,6 +681,10 @@ three checks above first.
 > playground control plane (`regional.metadata.playground.us-east1.gcp.warpstream.com`),
 > possibly far from your VM. Use the numbers below to compare **settings** with each other,
 > not to compare WarpStream with another Kafka in absolute terms.
+>
+> Clusters also **expire 12 hours after agent start**. Before each test run, recreate the
+> stack (`docker compose up -d --force-recreate`) and re-create your test topics, so a
+> run never crosses the expiry. See [Playground expiry](#playground-expiry-12-hours).
 
 ### Why default Kafka client settings are slow on WarpStream
 
@@ -791,6 +830,7 @@ cost per GB** together.
 | Kafbat shows Avro or Protobuf values as garbled text | Set **Value Serde** to `SchemaRegistry` in the Messages tab. |
 | Striim / producer throughput far below Kafka (e.g. hundreds of records/s) | Default producer batching on few partitions, plus playground limits. See [section 9](#9-performance-testing-and-tuning). |
 | `init-schemas` stays in `Created` | It waits for `init-topics` to succeed. Check `docker compose logs init-topics`. |
+| Everything worked, then produce or consume fails or times out, and the agent logs `401::Unauthorized` (`PollJobs`, `NewFile`, `error allocating file ID`) | The playground cluster expired, 12 hours after agent start. Run `docker compose up -d --force-recreate` and re-create your own topics. See [Playground expiry](#playground-expiry-12-hours). |
 | `Kafka Error 56 ... agentpool 500` repeated for minutes | Transient playground control-plane issue. Restart with `docker compose restart warpstream`. |
 
 ---
@@ -807,7 +847,8 @@ docker compose down -v
 
 ## 12. Going beyond the playground
 
-Playground mode is for quick tests. For a persistent cluster:
+Playground mode is for quick tests: clusters are rate-limited and expire after 12 hours.
+For a persistent cluster:
 
 1. Create a free account at https://console.warpstream.com and create a **BYOC** virtual cluster.
 2. Note the **Virtual Cluster ID**, **Agent Key** and **region**.
