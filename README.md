@@ -700,6 +700,11 @@ docker compose exec -e RECORDS=500000 -e RECORD_SIZE=1024 -e PARTITIONS=24 -e SC
 | `TUNED_PROPS` | see table above | Producer properties for B and C |
 | `SCENARIOS` | `ABC` | Which scenarios to run |
 | `CLEANUP` | `true` | Delete the benchmark topics afterwards |
+| `KAFKA_HEAP_OPTS` | `-Xmx1G` | Producer JVM heap. Must be larger than `buffer.memory` (256 MB when tuned) |
+
+If a scenario fails (for example the producer runs out of memory), the script prints the
+error, shows the scenario as `FAILED` in the summary and carries on
+with the next one.
 
 **Example results**: laptop → playground (`us-east1`), 300 B records, `acks=all`.
 Absolute numbers vary between runs and are limited by the playground; the ratios are the
@@ -748,6 +753,50 @@ Roughly in order of impact:
    `ParallelThreads`, partition-aware read), the same `Serializer`, and the same topic
    partition count for both clusters.
 
+### Find what limits a pipeline
+
+If `perf-test.sh` is fast on a VM but a pipeline on the same VM is not, look at what the
+agent is serving while the pipeline runs. [`scripts/ws-sample.sh`](scripts/ws-sample.sh)
+reads the agent's metrics twice and prints the Schema Registry and Produce calls per
+second, with their average latency. Run it on the Docker host:
+
+```bash
+bash scripts/ws-sample.sh 60
+```
+
+```
+Type      Operation                              calls/sec    avg ms/call
+SR        subjects.lookup_schema                       2.5          361.6
+KAFKA     Produce                                      0.7          532.1
+```
+
+Calls per second × average milliseconds per call close to 1000 means a client spends
+almost all its time waiting on that operation. For example, 7 calls/s × 140 ms.
+
+**Schema Registry calls made by producers are slow in playground mode.** Measured from
+inside the Docker network, with the control plane in `us-east1`:
+
+| Registry call | Made by | Time per call |
+|---|---|---|
+| `GET /schemas/ids/{id}`: schema by ID | Consumers | ~5 ms (answered by the agent) |
+| `POST /subjects/{subject}`: look up a schema's ID | Producers | ~370 ms |
+| `POST /subjects/{subject}/versions`: register | Producers | ~420 ms |
+| `GET /subjects` | Tools | ~330 ms |
+
+A Confluent Schema Registry on the same host answers these in about a millisecond. So a
+writer that formats Avro through the registry, such as Striim's `AvroFormatter` with a
+registry connection profile, can be capped by registry round trips if it calls the
+registry often, however well the producer is tuned. To check:
+
+* Run `ws-sample.sh` during the pipeline run and look for `SR` rows.
+* Run a copy of the pipeline that doesn't use the registry (for example
+  `JSONFormatter`) against a new topic with the same partitions. If it is much faster,
+  the registry is the limit.
+
+If it is, a BYOC cluster with its control plane in a region near the VM shortens each
+call. For a like-for-like comparison with a Confluent setup that used a local Confluent
+Schema Registry, use the same kind of local registry for the WarpStream run too.
+
 ### What a fair comparison with Apache Kafka or Confluent needs
 
 | | This playground stack | Production-like WarpStream test |
@@ -790,6 +839,8 @@ cost per GB** together.
 | `409` / `is_compatible: false` when registering | The new schema breaks the subject's compatibility level. Add defaults, or change the level with `PUT /config/<subject>`. |
 | Kafbat shows Avro or Protobuf values as garbled text | Set **Value Serde** to `SchemaRegistry` in the Messages tab. |
 | Striim / producer throughput far below Kafka (e.g. hundreds of records/s) | Default producer batching on few partitions, plus playground limits. See [section 9](#9-performance-testing-and-tuning). |
+| `perf-test.sh` scenario shows `FAILED` with `java.lang.OutOfMemoryError: Java heap space` | The producer heap is smaller than `buffer.memory`. Raise it, e.g. `-e KAFKA_HEAP_OPTS=-Xmx2G`, or lower `buffer.memory` in `TUNED_PROPS`. |
+| Pipeline with an Avro formatter stays around 1k records/s after tuning | Possibly waiting on Schema Registry calls. See [Find what limits a pipeline](#find-what-limits-a-pipeline). |
 | `init-schemas` stays in `Created` | It waits for `init-topics` to succeed. Check `docker compose logs init-topics`. |
 | `Kafka Error 56 ... agentpool 500` repeated for minutes | Transient playground control-plane issue. Restart with `docker compose restart warpstream`. |
 
@@ -847,6 +898,7 @@ Registry docs). Then point `KAFKA_CLUSTERS_0_SCHEMAREGISTRY`, `SCHEMAREGISTRY_UR
 │   ├── init-topics.sh     # waits for agent, creates demo topics, seeds data
 │   ├── init-schemas.sh    # registers schemas, sets compatibility, seeds Avro/Protobuf data
 │   ├── perf-test.sh       # producer benchmark: defaults vs tuned batching vs partitions
-│   └── produce.sh         # produce N sample JSON messages to a topic
+│   ├── produce.sh         # produce N sample JSON messages to a topic
+│   └── ws-sample.sh       # agent metrics sampler: registry and produce calls/s and latency
 └── README.md
 ```
