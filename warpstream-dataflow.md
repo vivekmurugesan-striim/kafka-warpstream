@@ -17,6 +17,7 @@ Diagrams use [Mermaid](https://mermaid.js.org/) and render on GitHub.
 6. [Comparison table](#6-comparison-table)
 7. [Measured on the test VM](#7-measured-on-the-test-vm)
 8. [What changes outside the playground](#8-what-changes-outside-the-playground)
+9. [Configuring a Striim app to write to WarpStream](#9-configuring-a-striim-app-to-write-to-warpstream)
 
 ---
 
@@ -246,3 +247,137 @@ flowchart LR
 Expect produce latency of a few hundred milliseconds or less, depending on these
 settings. That still won't match a local single broker, so for Striim the other levers
 remain: several writers, and a supported way to keep more batches in flight per writer.
+
+## 9. Configuring a Striim app to write to WarpStream
+
+What we learned from tuning a Striim 5.4.2 app (Oracle `DatabaseReader` → `KafkaWriter` +
+`AvroFormatter`) against the WarpStream playground, compared with the same app writing to
+a local Confluent broker. Everything here was measured on the test VM unless marked
+otherwise.
+
+### What matters most
+
+Because each KafkaWriter is limited by acknowledgement time (section 5), **the only
+setting that raised throughput substantially was the number of KafkaWriter targets**
+writing in parallel. Kafka producer settings, partition count and `ParallelThreads`
+barely moved it.
+
+| Change tried on WarpStream | Records/s before → after | Effect |
+|---|---|---|
+| Producer tuning in `KafkaConfig` (`linger.ms`, `batch.size`, `buffer.memory`, `compression.type`) | ~1,000 → ~730–1,000 | None |
+| `linger.ms` 100 → 1000 | 728 → 729 | None: produce requests stayed at ~10/s |
+| Topic partitions 12 → 48 | ~1,080 → ~960 | None |
+| `ParallelThreads` not set → 4 | ~730 → ~1,080 | Small; still one Kafka producer |
+| Stream split by key across **4** KafkaWriter targets | ~1,080 → **~4,190** (peak ~4,560) | **~4×** |
+| Stream split by key across **8** KafkaWriter targets | ~4,190 → ~3,080 | Worse: limits shared inside Striim, and VM memory nearly exhausted |
+
+With Confluent, a single writer with Striim's default settings reached **~40,000
+records/s on a 1-partition topic**, so none of this tuning is needed there.
+
+### Parameters: standard Kafka vs WarpStream
+
+| Parameter | Where | Standard Kafka (Confluent run) | WarpStream | Why |
+|---|---|---|---|---|
+| Number of KafkaWriter targets | TQL: one `CREATE TARGET` per writer, fed by a routing CQ | 1 | **2–4**, split by key (see below); more only with spare memory and CPU | Each writer keeps ~4 batches in flight; more writers means more in flight. Measured ~1k → ~4.2k records/s with 4 |
+| Split streams | `CREATE STREAM … OF Global.WAEvent;` before each routing CQ | not needed | **Required** with `AvroFormatter formatAs: 'Native'` | Without it the CQ creates a new event type and the formatter fails to compile ("Native modes are only supported with WAEvent") |
+| Routing condition | CQ `WHERE` | not needed | `TO_LONG(s.data[0]) % N = i` on the primary key | Same key always goes to the same writer, and `PartitionKey: UseMessageKey` keeps it on the same partition, so per-key order is kept |
+| `ParallelThreads` | KafkaWriter | not set | 1–4 (small gain) | Adds processing threads, not producers |
+| `CheckpointTopicConfig` `PartitionCount` | KafkaWriter | 1 | **≥ `ParallelThreads`** | Striim warns that fewer checkpoint partitions than threads can cause recovery failures and data loss |
+| `KafkaConfig`: `linger.ms`, `batch.size` | KafkaWriter | Kafka defaults | No measurable effect; Striim batches itself. `batch.size=65536` is a candidate if writers wait on memory (not yet tested) | Striim's own per-partition batcher reads these, but the request pattern didn't change |
+| `KafkaConfig`: `buffer.memory` | KafkaWriter | Kafka default (32 MB) | **~64 MB per writer** | Keeps memory bounded when running several writers |
+| `KafkaConfig`: `compression.type` | KafkaWriter | none | `lz4` (harmless) | Fewer bytes to store; no throughput effect measured |
+| `CommitPolicy` | KafkaWriter | `EventCount=10000;Interval=15s` | `EventCount=500000;Interval=30s` | Each commit waits for in-flight data, about one ~490 ms round trip on WarpStream. Not measured in isolation |
+| `E1P` | KafkaWriter | `false` | `false` | Exactly-once mode (`true`) wasn't tested; it adds transactional round trips, which cost more on WarpStream |
+| `AutoCreateTopic` | KafkaWriter | `true` (created 1 partition) | **`false`**, pre-create the topic | A playground reset or expiry empties the cluster; auto-create then silently made a 1-partition topic |
+| Topic partitions | `kafka-topics --create` | 1 was enough | 12 (no gain from 48) | The limit is per writer, not per partition |
+| `PartitionKey` / `MessageKey` | KafkaWriter | `UseMessageKey` / `PrimaryKey` | Same | Keeps per-key ordering, also across split writers |
+| Schema Registry | `AvroFormatter` | Local Confluent Schema Registry (~1 ms) | Agent's built-in registry; producer-side lookups ~370–420 ms | Striim looks a schema up once and caches it: no registry calls seen during steady writes, so not a bottleneck |
+| Source (`DatabaseReader`) | Source | `FetchSize 10000` | Same | Not the limit: it reached ~40k records/s on Confluent and bursts of 11k+ on WarpStream before the writer held it back |
+| Striim JVM heap (`-Xmx`) | Striim startup config | 12 GB | **~8 GB** on a 15.5 GB VM shared with Oracle and the agent | The playground agent keeps all data in RAM; with 8 writers the VM was left with ~1 GB free and no swap |
+
+### WarpStream-side settings
+
+| Setting | Playground (this stack) | BYOC / `agent` mode | Effect on Striim |
+|---|---|---|---|
+| Control plane region | GCP `us-east1`, fixed | Choose a region near the VM | Shorter commit round trip on every write |
+| `-batchTimeout` | Not accepted (250 ms) | Lower, e.g. 50–100 ms (more storage writes, more cost) | Shorter time to acknowledge |
+| `-bucketURL` | `mem://` (agent RAM) | `s3://…` in the same region, or `file:///…` with a volume | Durable storage; agent memory no longer grows with data |
+| Rate limits, 12-hour expiry | Yes | No | Required for long or repeatable runs |
+
+Each writer's throughput scales with 1 ÷ acknowledgement time, so halving WarpStream's
+latency roughly doubles what every writer can do.
+
+### Split-by-key pattern (tested on Striim 5.4.2)
+
+```mermaid
+flowchart LR
+    SRC["DatabaseReader<br/>(Oracle TRANS)"] --> OS["OutputStream<br/>(WAEvent)"]
+    OS --> CQ0["CQ: ID % 4 = 0"] --> S0["Split0_Stream<br/>OF Global.WAEvent"] --> T0["KafkaWriter Target_0"]
+    OS --> CQ1["CQ: ID % 4 = 1"] --> S1["Split1_Stream"] --> T1["KafkaWriter Target_1"]
+    OS --> CQ2["CQ: ID % 4 = 2"] --> S2["Split2_Stream"] --> T2["KafkaWriter Target_2"]
+    OS --> CQ3["CQ: ID % 4 = 3"] --> S3["Split3_Stream"] --> T3["KafkaWriter Target_3"]
+    T0 & T1 & T2 & T3 --> TOPIC[("One topic, 12 partitions")]
+```
+
+One branch of the TQL. Repeat it for each `i` from 0 to N-1, giving every target the same
+properties and the same topic. Connection profile names are from the test setup; the
+full tested apps also set `CheckpointTopicConfig`, `SchemaEvolution` and `PersistSchema`.
+
+```sql
+CREATE STREAM App_Split0_Stream OF Global.WAEvent;
+
+CREATE CQ App_Split0_CQ
+INSERT INTO App_Split0_Stream
+SELECT * FROM App_OutputStream s
+WHERE TO_LONG(s.data[0]) % 4 = 0;
+
+CREATE TARGET App_Target_0 USING Global.KafkaWriter (
+  ConnectionProfileName: 'admin.Kafka_WarpStr_Connection_Profile',
+  Topics: 'TransPerfTest',
+  ParallelThreads: 4,
+  AutoCreateTopic: false,
+  E1P: false,
+  KafkaConfig: 'linger.ms=100;batch.size=1048576;buffer.memory=67108864;max.request.size=16777216;compression.type=lz4',
+  KafkaConfigPropertySeparator: ';',
+  KafkaConfigValueSeparator: '=',
+  CommitPolicy: 'EventCount=500000;Interval=30s',
+  MessageKey: 'PrimaryKey',
+  PartitionKey: 'UseMessageKey' )
+FORMAT USING Global.AvroFormatter (
+  formatAs: 'Native',
+  useSchemaRegistryConnectionProfile: 'true',
+  SchemaRegistryConnectionProfileName: 'admin.SchemaRegistry_CP',
+  SchemaRegistrySubjectName: 'UseTopicName' )
+INPUT FROM App_Split0_Stream;
+```
+
+`data[0]` is the first column of the source table, here the numeric primary key `ID`. For
+a text key, route on a hash of the key instead.
+
+Things to know about this pattern:
+
+* Every routing CQ reads the whole stream, so CPU grows with the number of writers.
+* Check afterwards that the topic's record count matches the source row count. The writer
+  is at-least-once, so retries can produce duplicates.
+* Beyond 4 writers on the test VM, throughput fell: the writers were all saturated, but
+  each produced fewer requests per second. Something shared inside Striim limits them,
+  as did VM memory. Retest on a larger VM before going further.
+
+### How to tell what limits a run
+
+| Check | Command | What it tells you |
+|---|---|---|
+| Produce requests and latency | `bash scripts/ws-sample.sh 60` | Records/s ÷ requests/s = records per request; requests/s × latency = requests in flight (~4 per writer) |
+| Schema Registry calls | same, `SR` rows | Rows at several calls/s mean the registry is in the way; none were seen in our runs |
+| Writer saturated? | `jcmd <pid> Thread.print \| grep -c onEmitFailure` | ≥ 1 per writer: writers are refusing input, so the writer side is the limit |
+| Producers per writer | `jcmd <pid> Thread.print \| grep -c '^"kafka-producer-network-thread'` | One per KafkaWriter target, regardless of `ParallelThreads` |
+| Memory | `free -m`, `jcmd <pid> GC.heap_info` | Free memory on the VM and heap actually in use; the playground agent's memory grows with data |
+| Broker baseline | `scripts/perf-test.sh` against each broker | What a plain producer achieves; compare Striim's rate with scenario A (untuned) and B (tuned) |
+
+### Open question for Striim
+
+Striim's KafkaWriter module contains `batchSendThreads`, `BatchSinkQueueSize`,
+`EventSinkQueueSize` and `AsyncModeBatchPolicy`. If one of these, or another supported
+property, raises the number or size of batches in flight per writer, a single writer could
+get much closer to the tuned-producer gap (~4.4×) without splitting the stream. These
+aren't documented, so confirm with Striim before using them.
