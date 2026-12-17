@@ -21,6 +21,7 @@
 #   TUNED_PROPS       producer props for B and C         (default: see below)
 #   SCENARIOS         which scenarios to run, e.g. "BC"  (default ABC)
 #   CLEANUP           delete benchmark topics at the end (default true)
+#   KAFKA_HEAP_OPTS   JVM heap for the producer          (default -Xmx1G)
 # =============================================================================
 set -euo pipefail
 
@@ -36,6 +37,9 @@ CLEANUP="${CLEANUP:-true}"
 # Larger batches + linger amortise WarpStream's higher per-request latency
 # (writes are acknowledged only once durably stored in object storage).
 TUNED_PROPS="${TUNED_PROPS:-linger.ms=100 batch.size=1048576 buffer.memory=268435456 max.request.size=16777216 compression.type=lz4}"
+# The Kafka tools default to a 256 MB heap, which the 256 MB buffer.memory
+# above does not fit into on large runs (java.lang.OutOfMemoryError).
+export KAFKA_HEAP_OPTS="${KAFKA_HEAP_OPTS:--Xmx1G}"
 
 RUN_ID="$(date +%s)"
 TOPIC_1P="perf-1p-${RUN_ID}"
@@ -51,10 +55,21 @@ create_topic() {
 run_scenario() {
   local label="$1" desc="$2" topic="$3" n="$4"; shift 4
   echo ">> ${label}: ${desc} (${n} x ${RECORD_SIZE} B -> ${topic})"
-  local line
-  line=$("${BIN}/kafka-producer-perf-test.sh" --topic "${topic}" \
-           --num-records "${n}" --record-size "${RECORD_SIZE}" --throughput -1 \
-           --producer-props bootstrap.servers="${BOOTSTRAP}" acks="${ACKS}" "$@" 2>&1 | tail -1)
+  local out line
+  # Only the final summary line has percentiles; progress lines do not. A
+  # failing producer (e.g. out of memory) must not abort the whole run under
+  # `set -e`: record the scenario as FAILED and still print the summary.
+  out=$("${BIN}/kafka-producer-perf-test.sh" --topic "${topic}" \
+          --num-records "${n}" --record-size "${RECORD_SIZE}" --throughput -1 \
+          --producer-props bootstrap.servers="${BOOTSTRAP}" acks="${ACKS}" "$@" 2>&1) || true
+  line=$(printf '%s\n' "${out}" | grep 'ms 99th' | tail -1 || true)
+  if [ -z "${line}" ]; then
+    local err
+    err=$(printf '%s\n' "${out}" | grep -m1 -E 'Exception|Error' || true)
+    echo "!! ${label} failed: ${err:-$(printf '%s\n' "${out}" | tail -1)}" >&2
+    RESULTS+=("${label}|${desc}|FAILED|-|-|-")
+    return
+  fi
   echo "   ${line}"
   # "<n> records sent, <rps> records/sec (<mbps> MB/sec), <avg> ms avg latency, <max> ms max latency, <p50> ms 50th, <p95> ms 95th, <p99> ms 99th, ..."
   local rps mbps avg p99
@@ -81,6 +96,7 @@ trap cleanup EXIT
 
 echo ">> Benchmarking ${BOOTSTRAP}  (acks=${ACKS}, record size ${RECORD_SIZE} B)"
 echo ">> Tuned producer props: ${TUNED_PROPS}"
+echo ">> Producer JVM heap: ${KAFKA_HEAP_OPTS}"
 create_topic "${TOPIC_1P}" 1
 create_topic "${TOPIC_NP}" "${PARTITIONS}"
 
