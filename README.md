@@ -36,11 +36,13 @@ where you can view topic configuration, schemas and messages.
  └──────────────┘  REST  :8081      └──────────────────────┘                    └─────────────────────┘
 ```
 
-* `warpstream playground` starts an agent that keeps record data in local storage inside
-  the container and registers a **free, temporary virtual cluster** in WarpStream Cloud for
+* `warpstream playground` starts an agent that keeps record data **in its own memory**
+  (`-bucketURL` defaults to `mem://warpstream_playground`) and registers a **free, temporary virtual cluster** in WarpStream Cloud for
   metadata. You don't need an account, but the machine **needs outbound internet access**.
 * Playground clusters are **ephemeral and rate-limited**. Use them for functional testing,
-  not benchmarks. Data is lost when the container is removed.
+  not benchmarks. Data is lost when the container restarts, and the agent's memory grows
+  with the data written. See [warpstream-dataflow.md](warpstream-dataflow.md) for how a
+  write flows through the agent and control plane, compared with standard Kafka.
 * **A playground cluster expires 12 hours after the agent starts.** From then on the agent
   can't write or read: its logs fill with `401::Unauthorized`, clients time out, and all
   topics, data and schemas are gone. Recreate the stack to get a new cluster (see
@@ -689,7 +691,8 @@ three checks above first.
 ### Why default Kafka client settings are slow on WarpStream
 
 * WarpStream acknowledges a produce request only after the data is **durably stored** in
-  object storage (local disk in playground) and committed to the control plane. Each
+  object storage (in the agent's memory in playground mode) and committed to the control
+  plane ([diagrams](warpstream-dataflow.md)). Each
   request takes hundreds of milliseconds, versus a few milliseconds for a Kafka broker
   writing to its local disk.
 * The Kafka producer defaults to **16 KB batches** (`batch.size=16384`), **no linger**
@@ -842,11 +845,11 @@ Schema Registry, use the same kind of local registry for the WarpStream run too.
 |---|---|---|
 | Cluster | Playground: rate-limited, temporary | **BYOC** virtual cluster (see [section 12](#12-going-beyond-the-playground)) |
 | Control plane | `us-east1` (GCP) | Region closest to the VM |
-| Storage | Local disk in the container | **S3 bucket in the same region** as the agents (S3 Express One Zone for lower latency) |
+| Storage | In the agent's memory (`mem://`) | **S3 bucket in the same region** as the agents (S3 Express One Zone for lower latency) |
 | Agent resources | Shares a VM with the database and Striim | Dedicated vCPUs and memory, ideally a separate instance |
 | Durability | Ack after durable write | Same. Compare against a **replicated** Kafka cluster (`acks=all`, RF=3), not a single local broker |
 
-S3 doesn't make WarpStream faster than the playground's local disk; it adds latency.
+S3 doesn't make WarpStream faster than the playground's in-memory storage; it adds latency.
 What a BYOC + S3 setup removes are the playground's rate limits and remote control
 plane, so you measure what you'd run in production. Expect produce latency of a few
 hundred milliseconds even then. Report **throughput, p50/p99 end-to-end latency and
@@ -941,5 +944,6 @@ Registry docs). Then point `KAFKA_CLUSTERS_0_SCHEMAREGISTRY`, `SCHEMAREGISTRY_UR
 │   ├── perf-test.sh       # producer benchmark: defaults vs tuned batching vs partitions
 │   ├── produce.sh         # produce N sample JSON messages to a topic
 │   └── ws-sample.sh       # agent metrics sampler: registry and produce calls/s and latency
+├── warpstream-dataflow.md  # diagrams: WarpStream playground vs Kafka write/read path
 └── README.md
 ```
