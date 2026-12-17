@@ -63,7 +63,13 @@ where you can view topic configuration, schemas and messages.
 
 * Docker Engine 24+ (or Docker Desktop) with Docker Compose v2 (`docker compose`)
 * Outbound HTTPS access to `*.warpstream.com` (playground control plane)
-* Free host ports: `9092`, `8081`, `8090`, `8085`, `8082`. You can change them in [`.env`](.env):
+* Free host ports: `9092`, `8081`, `8090`, `8085`, `8082`. These are the defaults. To
+  change any of them, copy [`.env.example`](.env.example) to `.env` and edit it.
+  Docker Compose reads `.env` automatically, and git ignores it:
+
+  ```bash
+  cp .env.example .env
+  ```
 
   ```dotenv
   WARPSTREAM_KAFKA_PORT=9092
@@ -582,7 +588,7 @@ then talk to the wrong broker. Pick one of these instead:
 * **Run Striim in a container on `warpstream-net` (C2).** Containers on that network reach
   `warpstream:9092` directly and never touch the VM's port 9092, so both Kafkas can coexist.
   Set WarpStream's host port to something free (for example `WARPSTREAM_KAFKA_PORT=19092`
-  in `.env`) so the stack can start.
+  in `.env`, copied from `.env.example`) so the stack can start.
 
 > Recreating the `warpstream` container starts a **new playground cluster**, so topics,
 > data and schemas are reset. The init jobs re-create the demo topics and schemas.
@@ -866,7 +872,7 @@ cost per GB** together.
 
 | Symptom | Cause / fix |
 |---|---|
-| `Bind for 0.0.0.0:8080 failed: port is already allocated` | Another service uses the port. Change it in `.env`. |
+| `Bind for 0.0.0.0:8080 failed: port is already allocated` | Another service uses the port. Copy `.env.example` to `.env` and change it there. |
 | `localhost:8081/subjects` returns 404 or HTML | Something else (often a UI, or a stack started before this change) holds host port 8081. Run `docker compose ps` and check that `8081` is published by `warpstream`. |
 | UI shows the cluster offline right after startup | The agent is still registering with the playground. Wait 10–20 s and refresh. |
 | `init-topics` exits with code 1 | No outbound internet, or the playground control plane is unreachable. Check `docker compose logs warpstream`. |
@@ -930,7 +936,8 @@ Registry docs). Then point `KAFKA_CLUSTERS_0_SCHEMAREGISTRY`, `SCHEMAREGISTRY_UR
 ```
 .
 ├── docker-compose.yml     # the stack
-├── .env                   # host port overrides
+├── .env.example           # host port overrides: copy to .env (git-ignored) to change ports
+├── .gitignore
 ├── schemas/
 │   ├── order.avsc         # Avro schema   -> subject orders-avro-value
 │   └── customer.proto     # Protobuf      -> subject customers-proto-value
